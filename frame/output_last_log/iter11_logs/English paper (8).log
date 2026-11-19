@@ -1,0 +1,31 @@
+开始OCR: 共 9 个条带(两相位错开)
+PROG 1/9
+  条带 1/9 (y=0..1200) 累计行 27
+PROG 2/9
+  条带 2/9 (y=550..1750) 累计行 43
+PROG 3/9
+  条带 3/9 (y=1100..2300) 累计行 43
+PROG 4/9
+  条带 4/9 (y=1650..2850) 累计行 44
+PROG 5/9
+  条带 5/9 (y=2200..3400) 累计行 45
+PROG 6/9
+  条带 6/9 (y=2750..3950) 累计行 45
+PROG 7/9
+  条带 7/9 (y=3300..4500) 累计行 45
+PROG 8/9
+  条带 8/9 (y=3850..4612) 累计行 46
+PROG 9/9
+  条带 9/9 (y=4400..4612) 累计行 47
+英语占比: 字母614 / (字母614+汉字80) = 88.47%
+>>> 自动识别判定: 英语大题
+读取图片: C:\Users\PHY\桌面\xparse-sample-projects-main\question-split-demo\default\images\English paper (8).jpg
+图片尺寸: 1968 x 4612
+复用已OCR结果: 35 行
+英语占比: 字母614 / (字母614+汉字80) = 88.47%
+  标记[sec] y=282 xs=301 "单元夯基：共10 小题，每小题1 分，满分 10"
+检出分段标记: 1 个
+合并后框数: 1 个
+已保存: C:\Users\PHY\桌面\xparse-sample-projects-main\question-split-demo\default\output\iter11\English paper (8)_framed.jpg
+框1: y 281..4612  [sec] "单元夯基：共10 小题，每小题1 分，满分 10"
+DONE 1

@@ -1,0 +1,34 @@
+开始OCR: 共 8 个条带(两相位错开)
+PROG 1/8
+  条带 1/8 (y=0..1200) 累计行 18
+PROG 2/8
+  条带 2/8 (y=550..1750) 累计行 42
+PROG 3/8
+  条带 3/8 (y=1100..2300) 累计行 66
+PROG 4/8
+  条带 4/8 (y=1650..2850) 累计行 82
+PROG 5/8
+  条带 5/8 (y=2200..3400) 累计行 93
+PROG 6/8
+  条带 6/8 (y=2750..3950) 累计行 115
+PROG 7/8
+  条带 7/8 (y=3300..4421) 累计行 140
+PROG 8/8
+  条带 8/8 (y=3850..4421) 累计行 149
+英语占比: 字母4307 / (字母4307+汉字23) = 99.47%
+>>> 自动识别判定: 英语大题
+读取图片: C:\Users\PHY\桌面\xparse-sample-projects-main\question-split-demo\default\images\English paper (6).jpg
+图片尺寸: 1688 x 4421
+复用已OCR结果: 97 行
+英语占比: 字母4307 / (字母4307+汉字23) = 99.47%
+  标记[letter] y=2216 xs=840 "D"
+检出分段标记: 1 个
+字母救援: 区间 y0..2216 找回 [1, 2, 3] 共25块
+  救援字母: y=121 xs=829 'C'
+  救援字母: y=1446 xs=901 'B.'
+字母救援新增 2 个标记, 现有 3 个
+合并后框数: 2 个
+已保存: C:\Users\PHY\桌面\xparse-sample-projects-main\question-split-demo\default\output\iter11\English paper (6)_framed.jpg
+框1: y 120..2214  [letter] "C"
+框2: y 2214..4421  [letter] "D"
+DONE 2
