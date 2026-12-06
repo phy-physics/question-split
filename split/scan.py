@@ -23,30 +23,28 @@ import numpy as np
 import cv2
 
 
-# ---------- 中文路径读写: cv2 原生 imread/imwrite 不支持中文路径, 需用 np.fromfile + imdecode 绕过 ----------
 def imread_unicode(path):
     """兼容中文路径的 imread: 先把文件读成字节流, 再解码成图片(避免中文路径报错)"""
-    data = np.fromfile(path, dtype=np.uint8)          # 按字节读出整个文件
-    return cv2.imdecode(data, cv2.IMREAD_COLOR)        # 字节流 -> BGR 彩色图
+    data = np.fromfile(path, dtype=np.uint8)
+    return cv2.imdecode(data, cv2.IMREAD_COLOR)
 
 
 def imwrite_unicode(path, img):
     """兼容中文路径的 imwrite: 先编码成内存字节, 再用 tofile 写出"""
-    ext = os.path.splitext(path)[1] or '.jpg'          # 取后缀, 没有就默认 .jpg
-    ok, buf = cv2.imencode(ext, img)                   # 图片 -> 内存里的字节流
+    ext = os.path.splitext(path)[1] or '.jpg'
+    ok, buf = cv2.imencode(ext, img)
     if ok:
-        buf.tofile(path)                               # 字节流写到磁盘(支持中文路径)
+        buf.tofile(path)
     return ok
 
 
-# ---------- 透视摆正: 找到试卷四个角, 把斜拍的纸拉正成矩形 ----------
 def order_points(pts):
     """把4个角点按 左上/右上/右下/左下 排好序, 供透视变换使用"""
     rect = np.zeros((4, 2), dtype='float32')
-    s = pts.sum(axis=1)                  # x+y 最小=左上, 最大=右下
+    s = pts.sum(axis=1)
     rect[0] = pts[np.argmin(s)]
     rect[2] = pts[np.argmax(s)]
-    diff = np.diff(pts, axis=1)          # y-x 最小=右上, 最大=左下
+    diff = np.diff(pts, axis=1)
     rect[1] = pts[np.argmin(diff)]
     rect[3] = pts[np.argmax(diff)]
     return rect
@@ -56,18 +54,16 @@ def four_point_transform(image, pts):
     """透视变换: 用4个角点把倾斜的试卷拉成正矩形(去梯形畸变)"""
     rect = order_points(pts)
     (tl, tr, br, bl) = rect
-    # 算出拉正后矩形的宽高(取对边较大值, 避免被压扁)
     widthA = np.sqrt(((br[0] - bl[0]) ** 2) + ((br[1] - bl[1]) ** 2))
     widthB = np.sqrt(((tr[0] - tl[0]) ** 2) + ((tr[1] - tl[1]) ** 2))
     maxWidth = max(int(widthA), int(widthB))
     heightA = np.sqrt(((tr[0] - br[0]) ** 2) + ((tr[1] - br[1]) ** 2))
     heightB = np.sqrt(((tl[0] - bl[0]) ** 2) + ((tl[1] - bl[1]) ** 2))
     maxHeight = max(int(heightA), int(heightB))
-    # 目标: 一个标准矩形的4个角
     dst = np.array([[0, 0], [maxWidth - 1, 0],
                     [maxWidth - 1, maxHeight - 1], [0, maxHeight - 1]], dtype='float32')
-    M = cv2.getPerspectiveTransform(rect, dst)   # 求 原图4点->目标4点 的变换矩阵
-    return cv2.warpPerspective(image, M, (maxWidth, maxHeight))  # 应用变换
+    M = cv2.getPerspectiveTransform(rect, dst)
+    return cv2.warpPerspective(image, M, (maxWidth, maxHeight))
 
 
 def resize(image, height=None):
@@ -93,16 +89,15 @@ def find_paper_contour(image, min_area_ratio=0.15):
     # 白纸最亮, 用 Otsu 自动阈值把亮区(=纸)抠出来
     blur = cv2.GaussianBlur(gray, (5, 5), 0)
     _, bw = cv2.threshold(blur, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-    # 闭运算: 把字/笔迹造成的小洞填上, 让纸面连成一整块
     k = np.ones((15, 15), np.uint8)
     bw = cv2.morphologyEx(bw, cv2.MORPH_CLOSE, k)
     cnts, _ = cv2.findContours(bw, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     if cnts:
-        c = max(cnts, key=cv2.contourArea)            # 最大的亮区 = 纸
+        c = max(cnts, key=cv2.contourArea)
         if cv2.contourArea(c) >= min_area:
-            return _contour_to_quad(c)                # 转成4个角
+            return _contour_to_quad(c)
 
-    # ---- 方法2(兜底): Canny 边缘 ----
+    # ---- 方法2(兜底): Canny边缘 ---- 阈值法没找到够大的亮区时才走到这里
     med = float(np.median(gray))
     edged = cv2.Canny(blur, int(0.66 * med), int(1.33 * med))
     cnts, _ = cv2.findContours(edged, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
@@ -128,16 +123,14 @@ def _contour_to_quad(c):
     return None
 
 
-# ---------- 核心: 彩色背景归一化(本脚本最重要的一步) ----------
 def color_normalize(image, kernel=0):
     """彩色背景归一化: 逐通道估计背景 -> 除法拉白 -> 保留颜色.
     返回 BGR 彩色图, 背景接近纯白, 笔迹保留原色."""
     h, w = image.shape[:2]
-    # 自动选背景估计核: 太小会把字当背景, 太大算得慢; 这里按图短边的3%取, 最小21
     if kernel <= 0:
         kernel = max(21, int(min(h, w) * 0.03))
     if kernel % 2 == 0:
-        kernel += 1                              # 形态学核必须是奇数
+        kernel += 1
     k = np.ones((kernel, kernel), np.uint8)
     out = np.zeros_like(image, dtype=np.float32)
     # 对 B,G,R 三个通道分别做: 背景估计(大核闭运算) + 除法归一化
@@ -145,13 +138,12 @@ def color_normalize(image, kernel=0):
     #          有色笔画各通道比例不同, 除以背景后比例(=颜色)被保留
     for c in range(3):
         ch = image[:, :, c].astype(np.float32)
-        bg = cv2.morphologyEx(ch, cv2.MORPH_CLOSE, k)   # 大核闭运算: 填补笔画, 估计该通道"纸面背景"
-        bg = np.maximum(bg, 1.0)                          # 防除零
-        out[:, :, c] = ch / bg * 255.0                    # 归一化: 把背景拉到255(白)
+        bg = cv2.morphologyEx(ch, cv2.MORPH_CLOSE, k)
+        bg = np.maximum(bg, 1.0)
+        out[:, :, c] = ch / bg * 255.0
     return np.clip(out, 0, 255).astype(np.uint8)
 
 
-# ---------- 扫描王模式: 在归一化基础上再做"推白+增强对比+锐化", 更像扫描全能王 ----------
 def camscanner_enhance(img, white_thr=210, lift_thr=150, sharpen=1.5,
                        text_dark=110, contrast=2.5):
     """扫描王模式: 推白背景 + 字压黑 + 增强对比 + 锐化, 全程保留颜色(不偏色).
@@ -164,10 +156,10 @@ def camscanner_enhance(img, white_thr=210, lift_thr=150, sharpen=1.5,
     """
     img = img.astype(np.float32)
     h, w = img.shape[:2]
-    mx = img.max(axis=2)                 # 每像素最亮通道(代表该像素有多亮)
+    mx = img.max(axis=2)
     scale = np.ones((h, w), np.float32)
 
-    # 1a) 硬推白: 最亮通道 >= white_thr -> 整个像素同倍率放大到纯白(灰底主力消除)
+    # 1a) 硬推白: 最亮通道>=white_thr的像素整倍率(BGR同乘, 不偏色)拉成纯白
     hard = mx >= white_thr
     if hard.any():
         scale[hard] = 255.0 / np.maximum(mx[hard], 1.0)
@@ -176,31 +168,28 @@ def camscanner_enhance(img, white_thr=210, lift_thr=150, sharpen=1.5,
     #     这一步专门清掉"没到纯白但发灰"的纸面, 是去灰底的关键
     soft = (mx >= lift_thr) & (mx < white_thr)
     if soft.any():
-        # t=0 时保持原样, t=1(接近white_thr)时拉到纯白 -> 平滑过渡, 不产生硬边
         t = (mx[soft] - lift_thr) / max(white_thr - lift_thr, 1)
-        target = mx[soft] + (255.0 - mx[soft]) * t       # 该像素提亮后的目标最亮值
+        target = mx[soft] + (255.0 - mx[soft]) * t
         scale[soft] = target / np.maximum(mx[soft], 1.0)
 
     img = img * scale[:, :, None]
     img = np.clip(img, 0, 255).astype(np.uint8)
 
-    # 2) 字压黑 + 对比度增强: 全部在 HSV 的 V(明度) 通道做 -> 不动色相, 颜色不偏
     hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
     v = hsv[:, :, 2]
     # 2a) 色阶拉伸: 自动取很亮的百分位当白点(=纯白), text_dark 当黑点(=纯黑)
     #     中间线性映射 -> 中灰的字被压黑, 灰白的底被推白, 字一下就清楚了
     white_pt = float(np.percentile(v, 99))
+    # 黑点强制低于白点, 防 text_dark>=white_pt 时色阶映射除零/反转
     black_pt = float(min(text_dark, max(white_pt - 1.0, 1.0)))
     vf = v.astype(np.float32)
     vf = np.clip((vf - black_pt) / max(white_pt - black_pt, 1.0) * 255.0, 0, 255)
     v = vf.astype(np.uint8)
-    # 2b) CLAHE 局部对比: 字更黑、底更白、细节更分明
     clahe = cv2.createCLAHE(clipLimit=max(contrast, 0.0), tileGridSize=(8, 8))
     v = clahe.apply(v)
     hsv[:, :, 2] = v
     img = cv2.cvtColor(hsv, cv2.COLOR_HSV2BGR)
 
-    # 3) 锐化: 非锐化掩膜(USM) -> 原图加重、减去模糊版, 边缘更利落
     if sharpen > 0:
         blur = cv2.GaussianBlur(img, (0, 0), 1.0)
         img = cv2.addWeighted(img, 1.0 + sharpen, blur, -sharpen, 0)
@@ -208,28 +197,27 @@ def camscanner_enhance(img, white_thr=210, lift_thr=150, sharpen=1.5,
     return np.clip(img, 0, 255).astype(np.uint8)
 
 
-# ---------- 主流程: 串起上面所有步骤 ----------
 def scan2(image, kernel=0, warp=True, camscanner=False,
           white_thr=210, lift_thr=150, text_dark=110, contrast=2.5):
     """完整流程: (可选)透视摆正 -> 彩色背景归一化 -> (可选)扫描王增强. 保留原色.
     white_thr/lift_thr/text_dark/contrast 只在 camscanner=True 时生效, 透传给 camscanner_enhance."""
-    if warp:                                    # 透视摆正(把斜拍的纸拉正)
-        DET_H = 800                             # 轮廓检测用的高度(比500保留更多边缘细节)
+    if warp:
+        # 在小图(高800)上找轮廓提速; 角点须乘回ratio映射到原图坐标再透视变换
+        DET_H = 800
         ratio = image.shape[0] / float(DET_H)
-        small = resize(image, height=DET_H)     # 缩小图上检测轮廓(快)
+        small = resize(image, height=DET_H)
         cnt = find_paper_contour(small)
         if cnt is not None:
-            image = four_point_transform(image, cnt * ratio)  # 在原图分辨率上做变换
+            image = four_point_transform(image, cnt * ratio)
         else:
             print('未找到试卷轮廓, 跳过透视变换')
-    res = color_normalize(image, kernel=kernel)  # 核心: 背景拉白 + 保彩色
+    res = color_normalize(image, kernel=kernel)
     if camscanner:
         res = camscanner_enhance(res, white_thr=white_thr, lift_thr=lift_thr,
                                   text_dark=text_dark, contrast=contrast)
     return res
 
 
-# ---------- 命令行入口 ----------
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('-i', '--image', required=True, help='输入图片路径')
@@ -251,13 +239,11 @@ def main():
     if image is None:
         raise SystemExit('读取失败: ' + args['image'])
 
-    # 调主流程
     res = scan2(image, kernel=args['kernel'], warp=not args['no_warp'],
                 camscanner=args['camscanner'],
                 white_thr=args['white_thr'], lift_thr=args['lift_thr'],
                 text_dark=args['text_dark'], contrast=args['contrast'])
 
-    # 确定输出路径: 没指定就存到 原名_scan2.jpg (扫描王模式则 _scan2cs.jpg)
     out = args['output']
     if not out:
         stem = os.path.splitext(os.path.basename(args['image']))[0]

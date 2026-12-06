@@ -27,12 +27,11 @@ from PIL import Image
 from rapidocr_onnxruntime import RapidOCR
 
 from add_frame2 import (load_and_clean, ocr_lines, boundary_above,
-                        draw_boxes, cn2num)
+                        draw_boxes, cn2num, make_ocr)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 OUTPUT_DIR = os.path.join(HERE, 'output')
 
-# ---------------- 分段标记识别 ----------------
 
 # "第X节" / "第X部分"(允许"第 二 节"中间有空格); 也兼容阿拉伯数字 "第2节"
 # 第2个捕获组区分 节/部: "部分"是大题级标题, 其下节号从1重启
@@ -80,7 +79,7 @@ def find_markers(seen, W, rowink, log=print):
     返回 [(ys, ye, xs, 类型, 文本), ...] 按 y 排序。
     """
     markers = []
-    nxt_sec = 1                     # 节标题期望的最小序号(仅无公式措辞时兜底)
+    nxt_sec = 1                     # 节标题期望的最小序号(无公式措辞时兜底)
     first_sec = True
     nxt_letter = 0                  # 字母标记: A=1, 必须严格递增
     for ys, ye, xs, txt in seen:
@@ -96,7 +95,7 @@ def find_markers(seen, W, rowink, log=print):
                 # 被单调性误拒, 导致其被并入上一框。部级标题本身即分段点。
                 markers.append((ys, ye, xs, 'sec', txt[:24]))
                 nxt_sec = 1
-                nxt_letter = 0      # 新部分内字母篇章也从A重新计
+                nxt_letter = 0
                 first_sec = False
                 continue
             # 主判据: 公式化措辞(共X小题/每小题/满分) —— 不怕序号被OCR误读
@@ -104,7 +103,7 @@ def find_markers(seen, W, rowink, log=print):
             if PAT_FORMULA.search(txt) or first_sec or val >= nxt_sec:
                 markers.append((ys, ye, xs, 'sec', txt[:24]))
                 nxt_sec = val + 1
-                nxt_letter = 0      # 新节内篇章字母从A重新计
+                nxt_letter = 0
                 first_sec = False
             continue
         # 无"第X节"前缀的节标题(实测 paper(8): "单元夯基：共10小题，每小题1分，满分10分")
@@ -117,22 +116,22 @@ def find_markers(seen, W, rowink, log=print):
             continue
         m = PAT_LETTER.match(txt) or PAT_PIAN.match(txt)
         if m and xs >= W * 0.30:
+            # 篇章标签必须居中且上方有整行空隙(选项残留贴左/紧贴题干)
             if same_line_sibling(seen, ys, xs):
                 continue            # 同行左侧另有文字: 分栏选项拆行, 非篇章标记
             if int(rowink[max(0, ys - 12):max(1, ys - 1) or 1].max()) > 8:
-                # 豁免: 紧贴上方的行是"Unit X 作业Y"页眉(标签常挤在页眉正下方)
+                # 豁免: 紧贴上方的行是"Unit X 作业Y"页眉(标签常挤在其正下方)
                 above = [l for l in seen if l[0] < ys and 0 <= ys - l[1] < 30]
                 if not any(PAT_UNIT.search(l[3]) for l in above):
-                    continue        # 上方有明显墨迹: 选项/正文拆行残留, 非篇章标签
+                    continue
             val = ord(m.group(1)) - ord('A') + 1
-            if val > nxt_letter:
+            if val > nxt_letter:    # 字母序号严格递增
                 markers.append((ys, ye, xs, 'letter', txt[:24]))
                 nxt_letter = val
-    # 去重: 间距<60px 的只保留先出现的(两相位OCR重复/第一部分+第一节)
     kept = []
     for mk in markers:
         if kept and mk[0] - kept[-1][0] < 60:
-            continue
+            continue                # 间距<60px视为同一标记, 只取先者
         kept.append(mk)
     for mk in kept:
         log(f'  标记[{mk[3]}] y={mk[0]} xs={mk[2]} "{mk[4]}"')
@@ -163,10 +162,9 @@ def rescue_letters(rgb, ocr, markers, W, log=print):
         c = mk[4].strip()[0]
         return ord(c) - 64 if 'A' <= c <= 'G' else None
 
-    # 按节分组收集缺口区间: (y0, y1, 缺失序号集合)
     gaps = []
-    exp = 1                           # 本节期望的下一个字母序号
-    last_y = 0                        # 本节内容起点
+    exp = 1
+    last_y = 0
     for mk in markers:
         if mk[3] == 'sec':
             exp = 1
@@ -175,7 +173,7 @@ def rescue_letters(rgb, ocr, markers, W, log=print):
             v = lval(mk)
             if v is None:
                 continue
-            if v > exp:               # exp..v-1 缺失
+            if v > exp:
                 gaps.append((last_y, mk[0], set(range(exp, v))))
             exp = v + 1
             last_y = mk[0]
@@ -240,13 +238,12 @@ def section_boundaries(markers):
             bds_mk.append(mk)
             skip_next_letter = True
         elif skip_next_letter and mk[0] - bds_mk[-1][0] < 400:
-            skip_next_letter = False        # 紧贴标题的首篇字母(如A)并入标题框
+            skip_next_letter = False
         else:
             bds_mk.append(mk)
     return bds_mk
 
 
-# ---------------- 总流程 ----------------
 
 def process_eng(src, out, log=None, progress=None, ocr=None, dump=False, seen=None,
                 result=None):
@@ -261,17 +258,17 @@ def process_eng(src, out, log=None, progress=None, ocr=None, dump=False, seen=No
     if progress is None:
         progress = lambda a, b: None
     log(f'读取图片: {src}')
-    rgb, rowink, ocrgb, _dark = load_and_clean(src)   # ocrgb=红蓝笔迹涂白, 供OCR
+    rgb, rowink, ocrgb, _dark = load_and_clean(src)
     H, W = rgb.shape[:2]
     log(f'图片尺寸: {W} x {H}')
     if seen is not None:
         log(f'复用已OCR结果: {len(seen)} 行')
-        if ocr is None:   # 字母救援仍需OCR实例
-            ocr = RapidOCR(intra_op_num_threads=1, inter_op_num_threads=1)
+        if ocr is None:
+            ocr = make_ocr()
     else:
         if ocr is None:
             log('加载 RapidOCR 模型...')
-            ocr = RapidOCR(intra_op_num_threads=1, inter_op_num_threads=1)
+            ocr = make_ocr()
         seen = ocr_lines(ocrgb, ocr, log, progress)
         log(f'OCR 完成: 去重后 {len(seen)} 行文本')
 
@@ -294,14 +291,13 @@ def process_eng(src, out, log=None, progress=None, ocr=None, dump=False, seen=No
     n_res = rescue_letters(ocrgb, ocr, markers, W, log)
     if n_res:
         log(f'字母救援新增 {n_res} 个标记, 现有 {len(markers)} 个')
-    # 救援块可能把分栏选项右栏读成孤立字母(如"B. Popular…"→"B."): 同样过滤
     markers = [mk for mk in markers
                if mk[3] != 'letter' or not same_line_sibling(seen, mk[0], mk[2])]
 
     bds_mk = section_boundaries(markers)
     log(f'合并后框数: {len(bds_mk)} 个')
-    bds = [max(1, boundary_above(rowink, mk[0])) for mk in bds_mk]   # 定界
-    out_img = draw_boxes(rgb, bds, color=(255, 0, 0), lw=3)   # 红框
+    bds = [max(1, boundary_above(rowink, mk[0])) for mk in bds_mk]
+    out_img = draw_boxes(rgb, bds, color=(255, 0, 0), lw=3)
     d = os.path.dirname(out)
     if d:
         os.makedirs(d, exist_ok=True)
@@ -313,7 +309,6 @@ def process_eng(src, out, log=None, progress=None, ocr=None, dump=False, seen=No
     # 返回真实框顶y(与draw_boxes一致), 而不是标记元组:
     # 调用方(len计数/BDS回传GUI叠线)需要的都是框顶数字
     if result is not None:
-        # 供GUI按框切割/导出题目CSV: 行文本与真实框顶
         result.update({'H': int(H), 'seen': seen, 'tops': bds})
     return bds, out
 
@@ -329,7 +324,7 @@ def main(argv):
              if f.lower().startswith('english paper')
              and os.path.splitext(f)[1].lower() in ('.jpg', '.jpeg', '.png')),
             key=lambda s: (len(s), s))
-        ocr = RapidOCR(intra_op_num_threads=1, inter_op_num_threads=1)
+        ocr = make_ocr()
         for i, f in enumerate(files):
             base = os.path.splitext(f)[0]
             print(f'\n########## {f}')

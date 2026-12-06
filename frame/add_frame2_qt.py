@@ -53,13 +53,10 @@ except ImportError:
 # 子进程 --pipeline 模式运行时 from add_frame2 import process 调用。
 
 
-# ---------------- 后台线程 ----------------
 
 SCRIPT_PATH = os.path.abspath(__file__)
-# 默认输出目录: 脚本同级的 output 文件夹
 OUTPUT_DIR = os.path.join(os.path.dirname(SCRIPT_PATH), 'output')
 
-# 候选解释器: 优先当前GUI自身, 再尝试本机已知的 Anaconda
 _PY_CANDIDATES = [sys.executable,
                   r'D:\Software\pytorch\Anaconda3\python.exe']
 _picked_python = None
@@ -98,7 +95,6 @@ def _pick_python(log=print):
         p = QProcess()
         p.setProcessChannelMode(QProcess.MergedChannels)
         p.setProcessEnvironment(_child_env(exe))
-        # selftest: 以与子进程完全相同的导入环境(PyQt5已加载)再导OCR
         p.start(exe, ['-u', SCRIPT_PATH, '--selftest'])
         ok = False
         if p.waitForStarted(8000):
@@ -136,7 +132,7 @@ class Worker(QProcess):
         self._wd.setSingleShot(True)
         self._wd.timeout.connect(self._on_timeout)
 
-    WD_MS = 180_000        # 无任何输出的容忍时限(模型加载+1个条带约90s)
+    WD_MS = 180_000
 
     def _on_timeout(self):
         if self.state() == QProcess.Running:
@@ -158,18 +154,18 @@ class Worker(QProcess):
         self._wd.start(self.WD_MS)
 
     def _on_ready(self):
-        self._wd.start(self.WD_MS)         # 收到任何输出即续命
+        self._wd.start(self.WD_MS)
         self._buf += bytes(self.readAllStandardOutput())
         while b'\n' in self._buf:
             raw, self._buf = self._buf.split(b'\n', 1)
             line = raw.decode('utf-8', 'replace').rstrip('\r')
-            if line.startswith('PROG '):        # 进度: PROG done/total
+            if line.startswith('PROG '):
                 try:
                     a, b = line[5:].split('/')
                     self.progress_sig.emit(int(a), int(b))
                 except ValueError:
                     self.log_sig.emit(line)
-            elif line.startswith('DONE '):      # 完成: DONE 题数
+            elif line.startswith('DONE '):
                 try:
                     self._n = int(line[5:])
                 except ValueError:
@@ -184,7 +180,6 @@ class Worker(QProcess):
             self._buf = b''
         crashed = (status == QProcess.CrashExit
                    or (code != 0 and self._n < 0))
-        # onnxruntime偶发原生崩溃(0xC0000005): 自动重试, 最多2次
         if crashed and self._tries < 2:
             self._tries += 1
             self._n = -1
@@ -204,7 +199,6 @@ class Worker(QProcess):
                 f'可再点一次"开始处理", 或查看崩溃日志。')
 
 
-# ---------------- 主窗口 ----------------
 
 class MainWindow(QMainWindow):
     def __init__(self):
@@ -220,7 +214,6 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(central)
         root = QHBoxLayout(central)
 
-        # 左侧控制面板
         left = QVBoxLayout()
         root.addLayout(left, stretch=0)
 
@@ -241,7 +234,6 @@ class MainWindow(QMainWindow):
         form.addRow('原图:', row_src)
         form.addRow('输出:', row_out)
         
-        # 题型选择: 自动识别(默认) / 选择题 / 英语大题
         self.cmb_mode = QComboBox()
         self.cmb_mode.addItem('自动识别（按字母占比判断）', 'auto')
         self.cmb_mode.addItem('选择题（1. 2. 3. 小题）', 'mcq')
@@ -279,7 +271,6 @@ class MainWindow(QMainWindow):
         row_open.addWidget(btn_folder)
         left.addLayout(row_open)
 
-        # 右侧预览
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
         self.preview = QLabel('处理后在此预览')
@@ -290,7 +281,6 @@ class MainWindow(QMainWindow):
         for w in (self.ed_src, self.ed_out):
             w.setMinimumWidth(320)
 
-    # ---- 交互 ----
 
     def _mode(self):
         """当前题型: 'auto'=自动识别 / 'mcq'=选择题(add_frame2) / 'eng'=英语大题(Eng_frame)"""
@@ -318,7 +308,6 @@ class MainWindow(QMainWindow):
             self, '选择试卷长图', '', '图片 (*.jpg *.jpeg *.png *.bmp)')
         if path:
             self.ed_src.setText(path)
-            # 默认输出: output文件夹下, 原图名+题型后缀
             base = os.path.splitext(os.path.basename(path))[0]
             self.ed_out.setText(os.path.join(OUTPUT_DIR, base + self._suffix()))
 
@@ -337,7 +326,6 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, '提示', '请先选择有效的原图')
             return
         if not out:
-            # 未填输出路径时, 兜底存到 output 文件夹
             base = os.path.splitext(os.path.basename(src))[0]
             out = os.path.join(OUTPUT_DIR, base + self._suffix())
             self.ed_out.setText(out)
@@ -366,7 +354,6 @@ class MainWindow(QMainWindow):
 
     def append_log(self, msg):
         self.log.appendPlainText(msg)
-        # 同步落盘, 便于事后诊断
         try:
             with open(os.path.join(os.path.dirname(SCRIPT_PATH),
                                    'add_frame2_qt_process.log'),
@@ -434,34 +421,29 @@ def main():
     # (两个算法模块都连带加载 numpy/cv2/rapidocr, 与子进程环境一致)
     if '--selftest' in sys.argv:
         sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-        import add_frame2  # noqa: F401
-        import Eng_frame   # noqa: F401
+        import add_frame2
+        import Eng_frame
         sys.exit(0)
 
-    # 子进程管线模式: 只跑算法, 日志走stdout, 不创建Qt窗口
     if '--pipeline' in sys.argv:
         i = sys.argv.index('--pipeline')
         rest = sys.argv[i + 1:]
-        # --mode mcq|eng 决定跑哪套算法, 缺省 mcq(选择题)
         mode = 'mcq'
         if '--mode' in rest:
             mi = rest.index('--mode')
             mode = rest[mi + 1]
             rest = rest[:mi] + rest[mi + 2:]
         src, out = rest[0], rest[1]
-        # 算法只在子进程模式导入, GUI主进程不碰OCR库, 保持启动轻量并规避DLL冲突
         sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
         import faulthandler
         faulthandler.enable()
         log = lambda m: print(m, flush=True)
         prog = lambda a, b: print(f'PROG {a}/{b}', flush=True)
         if mode == 'auto':
-            # 自动识别: 先OCR一次, 按字母占比决定走哪套算法(结果复用, 不重复OCR)
-            from add_frame2 import load_and_clean, ocr_lines, process
+            from add_frame2 import load_and_clean, ocr_lines, process, make_ocr
             from Eng_frame import is_english, process_eng
-            from rapidocr_onnxruntime import RapidOCR
             _rgb, _rowink, ocrgb, _dark = load_and_clean(src)
-            ocr = RapidOCR(intra_op_num_threads=1, inter_op_num_threads=1)
+            ocr = make_ocr()
             seen = ocr_lines(ocrgb, ocr, log, prog)
             eng = is_english(seen, log)
             log(f'>>> 自动识别判定: {"英语大题" if eng else "选择题"}')
@@ -473,18 +455,15 @@ def main():
                 _bds, n = process(src, out, log=log, progress=prog,
                                   ocr=ocr, seen=seen)
         elif mode == 'eng':
-            # 英语大题: Eng_frame.process_eng 返回 (标记列表, 输出路径)
             from Eng_frame import process_eng
             bds, _ = process_eng(src, out, log=log, progress=prog)
             n = len(bds)
         else:
-            # 选择题: add_frame2.process 返回 (框顶y列表, 题数)
             from add_frame2 import process
             _bds, n = process(src, out, log=log, progress=prog)
         print(f'DONE {n}', flush=True)
         sys.exit(0)
 
-    # 原生级崩溃(段错误)时把C栈写入日志, 便于定位
     import faulthandler
     crash_log = open(os.path.join(
         os.path.dirname(os.path.abspath(__file__)),

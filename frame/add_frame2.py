@@ -13,6 +13,16 @@ from PIL import Image
 from rapidocr_onnxruntime import RapidOCR
 
 
+def make_ocr():
+    """统一创建OCR实例(全项目唯一入口): GPU优先, 无GPU自动回落CPU.
+
+    RapidOCR 内部会检查 CUDA 是否真的可用: 装了 onnxruntime-gpu 且有显卡
+    就走 GPU 推理; 否则只打一条warning自动用CPU, 不会报错。
+    线程数限1: 规避onnxruntime多线程偶发原生崩溃(0xC0000005)。"""
+    return RapidOCR(det_use_cuda=True, cls_use_cuda=True, rec_use_cuda=True,
+                    intra_op_num_threads=1, inter_op_num_threads=1)
+
+
 def load_and_clean(src):
     """步骤1: 读图并做颜色清洗, 只保留黑色印刷墨迹。
 
@@ -26,13 +36,13 @@ def load_and_clean(src):
       dark   -- 黑色墨迹二值图(0/1), 供 left_blank 判断"题号左侧是否真空白"
     """
     rgb = np.array(Image.open(src).convert('RGB')).astype(np.uint8)
-    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)              # 灰度图, 用于亮度阈值
+    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
     R, G, B = rgb[:, :, 0].astype(int), rgb[:, :, 1].astype(int), rgb[:, :, 2].astype(int)
-    red = (R - np.maximum(G, B)) > 15                         # 红笔迹掩码(答题笔迹)
-    blue = (B - np.maximum(R, G)) > 15                        # 蓝笔迹掩码
-    dark = ((gray < 150) & ~red & ~blue).astype(np.uint8)     # 黑墨迹二值图
+    red = (R - np.maximum(G, B)) > 15      # 红笔迹掩码(答题笔迹)
+    blue = (B - np.maximum(R, G)) > 15      # 蓝笔迹掩码
+    dark = ((gray < 150) & ~red & ~blue).astype(np.uint8)   # 黑墨迹二值图
     ocrgb = rgb.copy()
-    ocrgb[red | blue] = 255                                   # 笔迹涂白, 只留印刷内容
+    ocrgb[red | blue] = 255                 # 笔迹涂白, 只留印刷内容送OCR
     return rgb, dark.sum(axis=1), ocrgb, dark
 
 
@@ -63,7 +73,7 @@ def ocr_lines(rgb, ocr, log=None, progress=None):
     STEP, OV = 1200, 100
     stride = STEP - OV
     windows = []
-    for off in (0, stride // 2):                  # 两个相位
+    for off in (0, stride // 2):
         y = off
         while y < H:
             y1 = min(H, y + STEP)
@@ -71,26 +81,27 @@ def ocr_lines(rgb, ocr, log=None, progress=None):
             if y1 == H:
                 break
             y += stride
-    windows = sorted(set(windows))                # 短图时相位窗口可能重合
+    windows = sorted(set(windows))
     log(f'开始OCR: 共 {len(windows)} 个条带(两相位错开)')
     for i, (y, y1) in enumerate(windows):
-        res, _ = ocr(rgb[y:y1])                   # 对当前条带做OCR
+        res, _ = ocr(rgb[y:y1])             # 对当前条带做OCR
         if res:
             for box, txt, conf in res:
-                if float(conf) < 0.5:             # 丢弃低置信度结果
+                if float(conf) < 0.5:       # 丢弃低置信度结果
                     continue
-                ys = int(min(p[1] for p in box)) + y   # 文字框顶边y
-                ye = int(max(p[1] for p in box)) + y   # 文字框底边y
-                xs = int(min(p[0] for p in box))       # 左边x(用于判断是否行首)
+                ys = int(min(p[1] for p in box)) + y   # 行顶边(换算回整图)
+                ye = int(max(p[1] for p in box)) + y   # 行底边
+                xs = int(min(p[0] for p in box))       # 行左边(判行首用)
                 lines.append((ys, ye, xs, txt))
         progress(i + 1, len(windows))
         log(f'  条带 {i + 1}/{len(windows)} (y={y}..{y1}) 累计行 {len(lines)}')
-    lines.sort()                                  # 按顶边y从上到下排序
+    lines.sort()
 
     seen = []
     for ys, ye, xs, txt in lines:
+        # 重叠区会把同一行读两次: (y,x,文本)近似相同即视为重复
         if any(abs(ys - py) < 15 and abs(xs - px) < 15 and pt == txt
-               for py, _pe, px, pt in seen):      # 重叠区重复行去重
+               for py, _pe, px, pt in seen):
             continue
         seen.append((ys, ye, xs, txt))
     return seen
@@ -134,12 +145,12 @@ def _if_fraction(seen, ys, xs, txt):
     """
     for lys, lye, lxs, ltxt in seen:
         if lys == ys and abs(lxs - xs) < 12:
-            continue                                # 自己
+            continue
         if lys < ys < lye - 3:
-            return True                             # 被别的行框包住
+            return True
         if (len(ltxt.strip()) <= 3 and abs(lxs - xs) <= 60
                 and ys - 50 <= lye <= ys - 2 and lys > ys - 95):
-            return True                             # 头顶紧贴分子
+            return True
     return False
 
 
@@ -168,38 +179,38 @@ def find_stems(seen, relaxed=False, dark=None):
 
     返回 [(ys, ye, 文本前12字), ...]
     """
-    xs_lim = 300 if relaxed else 120              # 题号行左边x上限
-    pat = re.compile(r'^\s*(?:例|练|仿|变\s*式)?\s*(\d{1,2})\s*[\.．、]')  # 行首"数字+点/顿号", 兼容全半角; 允许"例1./练2."式讲义前缀
-    pat_nb = re.compile(r'^\s*(\d{1,2})\s*[（(]')  # 题号后无点直接跟括号
-    pat_dot = re.compile(r'^\s*[\.．、]\s*[（(]')   # 题号丢失只剩点
-    pat_bare = re.compile(r'^\s*(\d{1,2})\s*$')    # 题号单独成行
-    # 红笔圈残留混入题号前: 如 "020."(圈残成0) / "I22. "(圈残成I) —— 容忍0~3字符前缀
+    xs_lim = 300 if relaxed else 120        # 题号行左边x上限
+    # 行首"数字+点/顿号"(兼容全半角), 允许"例1./练2."式讲义前缀
+    pat = re.compile(r'^\s*(?:例|练|仿|变\s*式)?\s*(\d{1,2})\s*[\.．、]')
+    pat_nb = re.compile(r'^\s*(\d{1,2})\s*[（(]')       # 题号后无点直接跟括号
+    pat_dot = re.compile(r'^\s*[\.．、]\s*[（(]')       # 题号丢失只剩点
+    pat_bare = re.compile(r'^\s*(\d{1,2})\s*$')         # 题号单独成行
+    # 红笔圈残留混入题号前: 如 "020."/"I22." —— 容忍0~3字符前缀
     pat_loose = re.compile(r'^.{0,3}?(\d{1,2})\s*[\.．、](?!\d)')
     stems = []
-    nxt = None                    # 当前段期望的下一题号; None=尚未开段
+    nxt = None
     for ys, ye, xs, txt in seen:
-        if xs > xs_lim:                           # 只认行首位置的题号
-            # 切页空白把整行推右(实测103142题号2-5在xs≈400): 左侧真空白仍算行首
+        if xs > xs_lim:
+            # 切页空白把整行推右时, 左侧真空白仍算行首题号
             if dark is None or not left_blank(dark, ys, ye, xs):
                 continue
-        if stems and ys - stems[-1][0] < 100:     # 与上一题号间距过小, 视为误检
+        if stems and ys - stems[-1][0] < 100:     # 与上一题号太近, 视为误检
             continue
-        # "例/练/仿/变式"前缀行: 讲义例题自成编号序列
         is_ex = bool(re.match(r'^\s*(?:例|练|仿|变\s*式)\s*\d', txt))
         # 年份标签(如"（2025北京）"); 例题前缀行等效标签
         has_tag = ('（' in txt or '(' in txt or is_ex)
         m = pat.match(txt) or pat_nb.match(txt) or pat_loose.match(txt)
         num = int(m.group(1)) if m else None
         if num is not None and (num < 1 or PAT_CHAPTER.match(txt)):
-            num = None            # "0.003"小数/"7. 4. 1二项分布"式章节标题, 不是题号
+            num = None            # 小数/"7.4.1"式章节标题不是题号
         actual = None             # 判定通过时的"真实题号"
         if nxt is None:
             if num is not None and (has_tag or relaxed):
                 actual = num                      # 首段起点(可非1)
         elif num == nxt:
-            actual = num                          # 段内精确
+            actual = num                          # 段内精确递增
         elif is_ex and num is not None:
-            actual = num                          # 例题行自成一段: 不与前段编号强衔接
+            actual = num                          # 例题行自成一段
             # (实测103248: 普通序列走到"3、"后遇"例2."——期望4实得2,
             #  非1不满足重启条件被当正文丢; 例1.行OCR漏检时更接不上)
         elif num == 1 and (has_tag or relaxed):
@@ -208,7 +219,7 @@ def find_stems(seen, relaxed=False, dark=None):
               and (num == nxt + 10 or num == nxt * 11)):
             actual = nxt                          # OCR误读: 7→17, 9→99
         elif (has_tag or relaxed) and num is not None and nxt < num <= nxt + (5 if relaxed else 3):
-            actual = num                          # 跳号: 中间题号行漏识别(宽松档上限更大)
+            actual = num                          # 跳号: 中间题号行漏识别
         elif num is None and has_tag and pat_dot.match(txt):
             actual = nxt                          # 题号丢失只剩点
         else:
@@ -216,7 +227,7 @@ def find_stems(seen, relaxed=False, dark=None):
             if (mb and int(mb.group(1)) == nxt
                     and (xs <= 120 or (dark is not None and left_blank(dark, ys, ye, xs)))
                     and not _if_fraction(seen, ys, xs, txt)):
-                actual = nxt                      # 题号单独成行(排除竖式分数的分子/分母)
+                actual = nxt                      # 题号单独成行(排除分数)
         if actual is not None:
             stems.append((ys, ye, txt[:12]))
             nxt = actual + 1
@@ -246,24 +257,23 @@ def rescue_gap_stems(rgb, ocr, seen, stems, log=None, dark=None):
     # 数字+点, 且点后不能紧跟数字: 排除正文里的 "0.5" / "00.3%" 等小数、百分数
     # 同样容忍红圈残留前缀("020."/"I22.")
     pat = re.compile(r'^.{0,3}?(\d{1,2})\s*[\.．、](?!\d)')
-    # 宽块专用: 允许点后紧跟数字("22.2010"), 由"缺号集合"约束防伪
     pat_w = re.compile(r'^.{0,3}?(\d{1,2})\s*[\.．、]')
 
-    def num_of(txt):                                   # 从题号文本解析编号
+    def num_of(txt):
         m = (re.match(r'^.{0,3}?(\d{1,2})\s*[\.．、](?!\d)', txt)
-             or re.match(r'^\s*(\d{1,2})', txt))       # 与pat同序: 先认"数字+点"再退裸数字
+             or re.match(r'^\s*(\d{1,2})', txt))
         return int(m.group(1)) if m else None
 
-    spans = []                                         # 救援区间: (y0, y1, 缺失编号集合|None)
+    spans = []
     if stems:
         n0 = num_of(stems[0][2])
-        if n0 and n0 > 1:                              # 卷首: 上面可能还有题
+        if n0 and n0 > 1:                 # 卷首: 首题>1, 前面可能有被漏的题
             spans.append((0, stems[0][0], set(range(1, n0))))
-        for a, b in zip(stems, stems[1:]):             # 序列缺口
+        for a, b in zip(stems, stems[1:]):
             na, nb = num_of(a[2]), num_of(b[2])
             if na is not None and nb is not None and nb > na + 1:
-                spans.append((a[0], b[0], set(range(na + 1, nb))))
-        spans.append((stems[-1][0], H, None))          # 卷尾: 后面可能还有题
+                spans.append((a[0], b[0], set(range(na + 1, nb))))   # 段内缺口
+        spans.append((stems[-1][0], H, None))    # 卷尾: 最后一题之后
     spans = [(max(0, s - 20), min(H, e + 20), ms) for s, e, ms in spans]
 
     added = 0
@@ -273,7 +283,7 @@ def rescue_gap_stems(rgb, ocr, seen, stems, log=None, dark=None):
         y = s
         while y < e:
             y1 = min(e, y + bh)
-            res, _ = ocr(rgb[y:y1, :bw])               # 只OCR左栏小块
+            res, _ = ocr(rgb[y:y1, :bw])
             for box, txt, conf in (res or []):
                 m = accept(txt)
                 if m is None or float(conf) < 0.5:
@@ -284,7 +294,7 @@ def rescue_gap_stems(rgb, ocr, seen, stems, log=None, dark=None):
                 if xs > 400 and (dark is None or not left_blank(dark, ys, ye, xs)):
                     continue
                 if any(abs(ys - py) < 15 and abs(xs - px) < 15
-                       for py, _pe, px, _pt in seen):  # 已有近似行则跳过
+                       for py, _pe, px, _pt in seen):
                     continue
                 seen.append(store(ys, ye, xs, txt) if store else (ys, ye, xs, txt))
                 added += 1
@@ -293,12 +303,14 @@ def rescue_gap_stems(rgb, ocr, seen, stems, log=None, dark=None):
                 break
             y += bs
 
-    BW, BH, BS = 460, 110, 90                          # 救援块: 宽/高/步长
+    # 第一遍: 左栏窄块(x<460, 高110, 步90) —— 小块被OCR内部放大重采样
+    BW, BH, BS = 460, 110, 90
     total = sum((e - s + BS - 1) // BS for s, e, _ in spans)
     log(f'缺口救援: {len(spans)} 个区间, 共 {total} 块')
     for s, e, _ms in spans:
         scan(s, e, BW, BH, BS, pat.match)
-    for s, e, ms in spans:                             # 第二遍: 已知缺号仍未找回
+    # 第二遍: 仍缺的号, 用宽块(x<900,高200)重扫让OCR把题号+题干连读
+    for s, e, ms in spans:
         if not ms or len(ms) > 5:
             continue
         have = {num_of(t) for ys, _ye, xs, t in seen if s <= ys <= e and xs <= 400}
@@ -307,13 +319,14 @@ def rescue_gap_stems(rgb, ocr, seen, stems, log=None, dark=None):
             continue
         log(f'救援第二遍: y={s}..{e} 仍缺 {sorted(still)}')
 
-        def accept_w(t, still=still):                  # 宽块: 题号必须落在缺号集合内
+        def accept_w(t, still=still):
             m = pat_w.match(t)
             return m if m and int(m.group(1)) in still else None
 
-        def store_w(ys, ye, xs, txt):                  # 只存"22."前缀: 整行会与条带OCR的
-            i = 0                                      # 同起点题干行(2010一2018…)去重相撞,
-            while i < len(txt) and not txt[i].isdigit():  # 否则该题号被序列校验丢弃
+        def store_w(ys, ye, xs, txt):
+            # 连读行截短成"13."式前缀, 保证 find_stems 的 pat 能认出
+            i = 0
+            while i < len(txt) and not txt[i].isdigit():
                 i += 1
             while i < len(txt) and txt[i].isdigit():
                 i += 1
@@ -334,16 +347,16 @@ def cn2num(s):
 
     例: '三'->3, '十'->10, '十一'->11, '二十三'->23
     """
-    if '十' in s:                                  # 带"十"的复合数字
+    if '十' in s:
         a, _, b = s.partition('十')
         if a and a not in CN_DIGITS:
             return None
         if b and b not in CN_DIGITS:
             return None
-        tens = CN_DIGITS.get(a, 1)                  # '十x'=10+x, 'x十'=x*10
+        tens = CN_DIGITS.get(a, 1)
         ones = CN_DIGITS.get(b, 0) if b else 0
         return tens * 10 + ones
-    return CN_DIGITS.get(s)                         # 一~九
+    return CN_DIGITS.get(s)
 
 
 def find_sections(seen, stems=None, dark=None):
@@ -362,7 +375,7 @@ def find_sections(seen, stems=None, dark=None):
     pat_sec = re.compile(r'^\s*([一二三四五六七八九十]{1,3})\s*[、]')
     pat_brk = re.compile(r'^\s*【[^】]{2,10}】\s*$')
     sections = []
-    nxt = None                          # 期望的下一个大题序号; None=尚未开段
+    nxt = None
     for ys, ye, xs, txt in seen:
         if xs > 120 and not (dark is not None and left_blank(dark, ys, ye, xs)):
             continue
@@ -376,8 +389,8 @@ def find_sections(seen, stems=None, dark=None):
         if m and val is None:
             continue
         if stems and not any(ys < s[0] <= ys + 2000 for s in stems):
-            continue                    # 标题下没有紧跟题目 → 误检
-        if brk or nxt is None or val == nxt or val == 1:   # 首段任意 / 严格+1 / 新卷从一重启
+            continue
+        if brk or nxt is None or val == nxt or val == 1:
             sections.append((ys, ye, txt[:16]))
             if not brk:
                 nxt = val + 1
@@ -397,7 +410,7 @@ def _is_numfrag(txt):
     if not t or len(t) > 6:
         return False
     if any('\u4e00' <= ch <= '\u9fff' for ch in t):
-        return t in ('一', '二', '十')          # 分数线/加号被误读成汉字
+        return t in ('一', '二', '十')
     return bool(PAT_NUMFRAG.match(t)) and any(ch.isdigit() for ch in t)
 
 
@@ -423,7 +436,7 @@ def _all_fraction(rowink, lines, yy, ystem):
             continue
         below = [l for l in frs if yy < l[0] <= yy + 25]
         above = [l for l in frs if yy - 25 <= l[1] < yy]
-        if below and above:                     # 卡在分子框与分母框的假空隙里
+        if below and above:
             yy = min(l[0] for l in above) - 2
             continue
         break
@@ -506,7 +519,7 @@ def boundary_above(rowink, ystem, lo=None, lines=None):
             return _fin(yy)
     for yy in range(ystem, min(len(rowink) - 3, ystem + 20)):
         if rowink[yy] <= 5 and rowink[yy + 1] <= 5 and rowink[yy + 2] <= 5:
-            return _fin(yy)  # 空隙在题号框顶下方(文字未开始)
+            return _fin(yy)
     # 常规窗口无空隙: 题号上方压着连续墨迹块(手写答案写得偏高/竖式分数,
     # 如103214第9题行末手写"0.4"高出题号框顶; 103346 Q7题号上方表格墨块)。
     # 分题核心是序号行, 序号行上的内容整体归本题 —— 向上穿过这一整块墨迹
@@ -520,16 +533,14 @@ def boundary_above(rowink, ystem, lo=None, lines=None):
         c = int(rowink[r]) + int(rowink[r + 1])
         if c < cost:
             best, cost = r, c
-    return _fin(best - 1)  # 框线画在 best..best+1
+    return _fin(best - 1)
 
 
-# 题干行(行首数字+点, 点后非数字): 排除地图图例里的小数行 "0.5862-0.7255"
 PAT_STEM_LINE = re.compile(r'^\s*(?:例|练|仿|变\s*式)?\s*\d{1,2}\s*[\.．、](?!\d)')
-PAT_OPT_LINE = re.compile(r'^\s*[A-Da-d]\s*[．.、。]')   # 选项行(行首A.-D., 容OCR把点读成句号、大小写C读成c)
+PAT_OPT_LINE = re.compile(r'^\s*[A-Da-d]\s*[．.、。]')
 # 材料引子行尾: "…据此完成下面2道小题。"/"…完成下面1-2题。" —— 其下方空隙是"材料+图"里的图
 # (实测103802: 引子写成"3-4题。""8-10题。"不带"小题", 旧模式不认, 材料被归进上一题框)
 PAT_MAT_END = re.compile(r'(?:小题|\d+\s*[-—~至]?\s*\d*\s*题)\s*[。．.]?\s*$')
-# 汉字计数: 图内坐标/图例标签行(如"103°50'0"E")汉字极少, 用来和正文行区分
 PAT_CJK = re.compile(r'[\u4e00-\u9fff]')
 
 
@@ -550,8 +561,8 @@ def tupian_dati(rowink, seen, ystem, yprev, is_title=False):
     cur = ystem
     lines = sorted(l for l in seen if yprev + 40 <= l[0] < cur - 5)
     crossed = False
-    stopped_at_q = False        # 扫描停在别题标记行(题干/选项)下方: 边界可信, 不必回退
-    anchor_lo = None            # 选项框底(软下限): 框线不进入选项文字带
+    stopped_at_q = False
+    anchor_lo = None
 
     def absorb_below(opt_ye):
         # 选择题锚点: 上一题的ABCD选项行是它内容的终点, 选项行以下、
@@ -575,24 +586,24 @@ def tupian_dati(rowink, seen, ystem, yprev, is_title=False):
         # (图内手写标注"4.,1" xs=791 不算题干)
         is_opt = bool(PAT_OPT_LINE.match(txt))
         other_q = (is_opt or (_xs <= 300 and PAT_STEM_LINE.match(txt)))
-        if cur - _ye > 35:                            # 大空隙
+        if cur - _ye > 35:
             if crossed or other_q:
                 stopped_at_q = stopped_at_q or other_q
                 if is_opt:
-                    absorb_below(_ye)                 # 跟紧选项块: 贴其下方空隙起框
-                break                                 # 只跨一次图 / 空隙上方是别题
-            if PAT_MAT_END.search(txt):               # 找到材料引子: 跨图续扫
+                    absorb_below(_ye)
+                break
+            if PAT_MAT_END.search(txt):
                 crossed = True
                 cur = _ys
                 continue
             if cur - _ye <= 900:
-                continue                              # 图内标签行: 不更新cur, 继续向上找
+                continue
             break
         if other_q:
-            stopped_at_q = True                       # 上一题的题干/选项就在头顶: 已到边界
+            stopped_at_q = True
             if is_opt:
                 absorb_below(_ye)
-            break                                     # 不吞题干行/选项行
+            break
         # 图内散落的标签行(坐标"103°50'0"E"、图例短线等)与题号行距也可能<=35,
         # 直接上移会把框顶拖进图里(实测103802 Q1横线穿过地图)。
         # 只有"像正文"的行(含>=4汉字)且与cur之间确实是行间隙(无成块墨迹)才上移。
@@ -604,7 +615,7 @@ def tupian_dati(rowink, seen, ystem, yprev, is_title=False):
         # 数百px, 拦住。
         yy = cur
         while yy > _ys and rowink[yy - 1] <= 5:
-            yy -= 1                                   # 先跳过行框与文字间的干净行
+            yy -= 1
         run = 0
         for r in range(yy - 1, _ys - 1, -1):
             if rowink[r] > 5:
@@ -612,7 +623,7 @@ def tupian_dati(rowink, seen, ystem, yprev, is_title=False):
             else:
                 break
         if run > 60:
-            continue                                  # 连续墨迹带过高=图内容, 不穿
+            continue
         cur = _ys
     if anchor_lo is None and not stopped_at_q and not is_title:
         # 兜底: 扫描因图空隙>900等提前中断, 从未碰到上一题选项行 ——
@@ -629,26 +640,25 @@ def tupian_dati(rowink, seen, ystem, yprev, is_title=False):
         if not stopped_at_q:
             yy = max(0, yprev)
             while yy < ystem - 1 and rowink[yy] <= 5:
-                yy += 1                             # 跳过标题框顶过冲空白
+                yy += 1
             while yy < ystem - 1:
                 if rowink[yy] <= 5 and rowink[yy + 1] <= 5:
                     nk = next((k for k in range(yy + 2, min(ystem, yy + 60))
                                if rowink[k] > 5), None)
                     if nk is None:
-                        break                       # 60px内不再起墨: 标题块结束
-                    yy = nk                         # 标题折行: 继续向下穿
+                        break
+                    yy = nk
                 yy += 1
             cur = min(cur, yy)
-    elif crossed:                                     # 跨图确认过材料归属: 允许贴近上一题
+    elif crossed:
         cur = max(cur, yprev + 120)
-    elif not stopped_at_q and cur < yprev + 300:      # 没停在别题标记行又贴近上一题:
-        cur = ystem                                   # 可能吞了上一题内容, 回退原逻辑
-    if anchor_lo is not None and anchor_lo >= cur:    # 回退后锚点带失效
+    elif not stopped_at_q and cur < yprev + 300:
+        cur = ystem
+    if anchor_lo is not None and anchor_lo >= cur:
         anchor_lo = None
     return boundary_above(rowink, cur, anchor_lo, seen)
 
 
-# 材料引子里的题号范围: "完成下面3-4题"/"完成1~2题"/"完成5、6题"
 PAT_GROUP_RANGE = re.compile(r'(\d{1,2})\s*[-—~至、]\s*(\d{1,2})\s*题')
 
 
@@ -682,12 +692,12 @@ def find_group_drops(seen, stems):
         idx = []
         for i, s in enumerate(stems):
             if s[0] < ys:
-                continue                              # 只并引子下方的小题
+                continue
             n = num_of(s[2])
             if n is not None and a <= n <= b:
                 idx.append(i)
         if len(idx) >= 2 and idx == list(range(idx[0], idx[-1] + 1)):
-            drops.update(idx[1:])                     # 组内只留第一道的分界线
+            drops.update(idx[1:])
     return drops
 
 
@@ -699,7 +709,7 @@ def draw_boxes(rgb, bds, color=(0, 0, 0), lw=2, base=None):
     返回画好框的新数组, 不修改原图。
     """
     H, W = rgb.shape[:2]
-    X0, X1 = 3, W - 4                             # 框的左右边距
+    X0, X1 = 3, W - 4
     out = rgb.copy() if base is None else base
     for i, top in enumerate(bds):
         bot = bds[i + 1] if i + 1 < len(bds) else H - 3
@@ -708,6 +718,7 @@ def draw_boxes(rgb, bds, color=(0, 0, 0), lw=2, base=None):
 
 
 def _stem_num(txt):
+    # 从题号行文本解析编号("13."→13), 认不出返回 None
     m = re.match(r'^.{0,3}?(\d{1,2})\s*[\.．、](?!\d)', txt) or re.match(r'^\s*(\d{1,2})', txt)
     return int(m.group(1)) if m else None
 
@@ -731,7 +742,6 @@ def find_jump_gaps(rowink, seen, stems, log=None):
         if na is None or nb is None or nb <= na + 1:
             continue
         miss = nb - na - 1
-        # OCR误读容错(7读成17)不是真跳号: 真缺题需要每道约250px的内容空间
         if b[0] - a[0] < miss * 250:
             continue
         opts = sorted(l for l in seen
@@ -788,43 +798,42 @@ def process(src, out, log=None, progress=None, ocr=None, seen=None, result=None)
     if progress is None:
         progress = lambda a, b: None
     log(f'读取图片: {src}')
-    rgb, rowink, ocrgb, dark = load_and_clean(src)  # 1) 颜色清洗(ocrgb=笔迹涂白, 供OCR; dark=黑墨二值)
+    rgb, rowink, ocrgb, dark = load_and_clean(src)
     H, W = rgb.shape[:2]
     log(f'图片尺寸: {W} x {H}')
 
     if seen is not None:
         log(f'复用已OCR结果: {len(seen)} 行')
-        if ocr is None:   # 缺口救援仍需OCR实例
-            ocr = RapidOCR(intra_op_num_threads=1, inter_op_num_threads=1)
+        if ocr is None:
+            ocr = make_ocr()
     else:
         log('加载 RapidOCR 模型...')
-        # 限制onnxruntime线程数=1: 规避多线程偶发原生崩溃(0xC0000005)
         if ocr is None:
-            ocr = RapidOCR(intra_op_num_threads=1, inter_op_num_threads=1)
-        seen = ocr_lines(ocrgb, ocr, log, progress)   # 2) 分条带OCR
+            ocr = make_ocr()
+        seen = ocr_lines(ocrgb, ocr, log, progress)
         log(f'OCR 完成: 去重后 {len(seen)} 行文本')
 
-    stems = find_stems(seen, dark=dark)           # 3) 题号序列(严格档)
+    stems = find_stems(seen, dark=dark)
     relaxed = False
-    if not stems:                                 # 一无所获时用宽松档兜底
-        stems = find_stems(seen, relaxed=True, dark=dark)   # (左边距大/无年份标签的练习册)
+    if not stems:
+        stems = find_stems(seen, relaxed=True, dark=dark)
         relaxed = True
         if stems:
             log('严格档未检出, 已改用宽松档(xs<=300, 首段免标签)')
-    if stems:                                     # 3a) 缺口救援(漏检行小块重扫)
+    if stems:
         added = rescue_gap_stems(ocrgb, ocr, seen, stems, log, dark=dark)
         if added:
             cand = find_stems(seen, relaxed=relaxed, dark=dark)
             if len(cand) > len(stems):
                 stems = cand
             log(f'救援后检出题目: {len(stems)} 道')
-    if stems and not relaxed:                     # 3a') 宽松档对照: 卷首题号被红笔圈掉点号时
-        cand = find_stems(seen, relaxed=True, dark=dark)   # 严格档开不了段, 宽松档能找回更多题才采纳
+    if stems and not relaxed:
+        cand = find_stems(seen, relaxed=True, dark=dark)
         if len(cand) > len(stems):
             stems, relaxed = cand, True
             log(f'宽松档对照提升: {len(stems)} 道')
     log(f'检出题目: {len(stems)} 道')
-    secs = find_sections(seen, stems, dark=dark)  # 3b) 大题标题(一、二、三、)
+    secs = find_sections(seen, stems, dark=dark)
     log(f'检出大题: {len(secs)} 个')
     for i, s in enumerate(secs):
         log(f'  大题{i + 1}: y={s[0]} "{s[2]}"')
@@ -834,9 +843,9 @@ def process(src, out, log=None, progress=None, ocr=None, seen=None, result=None)
     # 3c) 包含关系: 大题红框先把页面切成区域, 小题只在各自区域内重新找。
     #     每个大题内题号独立成列(编号可在每个大题内从1重启), 某大题内漏检
     #     不再拖垮其他大题; 区域内组不出序列时回退全局题号落在该段的结果。
-    rlo = None                                    # 每道小题所属区域顶y; None=未分区域
+    rlo = None
     if secs:
-        regions = [(-10 ** 9, secs[0][0])]        # 首个大题之前的孤立内容(卷眉等)
+        regions = [(-10 ** 9, secs[0][0])]
         regions += [(s[0], secs[i + 1][0] if i + 1 < len(secs) else 10 ** 9)
                     for i, s in enumerate(secs)]
         stems2, rlo2 = [], []
@@ -844,7 +853,6 @@ def process(src, out, log=None, progress=None, ocr=None, seen=None, result=None)
             seg = [l for l in seen if lo <= l[0] < hi]
             rs = find_stems(seg, dark=dark)
             rc = find_stems(seg, relaxed=True, dark=dark)
-            # 与全局同逻辑: 宽松档题数更多就采纳(严格档能开小段时不会自动试宽松档)
             if len(rc) > len(rs):
                 rs = rc
             if not rs:
@@ -863,35 +871,32 @@ def process(src, out, log=None, progress=None, ocr=None, seen=None, result=None)
         if rlo is None or (i and rlo[i] == rlo[i - 1]):
             yprev = stems[i - 1][0] if i else -10 ** 9
         else:
-            is_title = rlo[i] > -10 ** 9             # 区域顶=大题标题行(非卷眉)
+            is_title = rlo[i] > -10 ** 9
             yprev = rlo[i] if is_title else -10 ** 9
         bds.append(max(1, tupian_dati(rowink, seen, s[0], yprev, is_title)))
-    # 4b) 跳号补框: 题号行漏读导致合并时, 用缺题前一题的选项组补分界线
     extras = find_jump_gaps(rowink, seen, stems, log)
-    # 4c) 题组归并: "完成下面N-M题"引子下的组内小题并成一个框(去掉组内分界线)
     drops = find_group_drops(seen, stems)
     tops, bds_draw = [], []
     for i, bd in enumerate(bds):
-        tops.append(tops[-1] if i in drops else bd)  # 每题所属框顶(组内共享第一道)
+        tops.append(tops[-1] if i in drops else bd)
         if i not in drops:
             bds_draw.append(bd)
     bds_draw = sorted(bds_draw + extras)
     if drops:
         log(f'题组归并: 去除 {len(drops)} 条组内分界线, {len(stems)} 小题 -> {len(bds_draw)} 个框')
-    out_img = draw_boxes(rgb, bds_draw)          # 5) 小题黑框
+    out_img = draw_boxes(rgb, bds_draw)
     sds = []
-    if secs:                                      # 5b) 大题红框: 每个大题从本标题到下一标题
+    if secs:
         sds = [boundary_above(rowink, s[0], None, seen) for s in secs]
         draw_boxes(rgb, sds, color=(255, 0, 0), lw=3, base=out_img)
     d = os.path.dirname(out)
     if d:
-        os.makedirs(d, exist_ok=True)             # 输出目录不存在时自动创建
+        os.makedirs(d, exist_ok=True)
     Image.fromarray(out_img).save(out, quality=92)
     log(f'已保存: {out}')
 
-    selfcheck(rowink, bds_draw, tops, stems, log)  # 6) 自检
+    selfcheck(rowink, bds_draw, tops, stems, log)
     if result is not None:
-        # 供GUI按框切割/导出题目CSV: 行文本、题号、大题区、真实框顶
         result.update({'H': int(rgb.shape[0]), 'seen': seen, 'stems': stems,
                        'secs': secs, 'sds': sds, 'tops': bds_draw})
     return bds_draw, len(bds_draw)

@@ -74,7 +74,7 @@ def _build_meta(res, kind):
 def _fatal(msg):
     """依赖缺失或崩溃时: 打印+写日志+暂停, 避免双击运行闪退看不到原因."""
     logp = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                        'output_qt_error.log')
+                        'error_resons.log')
     try:
         with open(logp, 'w', encoding='utf-8') as f:
             f.write(msg)
@@ -109,22 +109,20 @@ except ImportError:
 # 子进程 --pipeline 模式运行时 from add_frame2 import process 调用。
 
 
-# ---------------- 后台线程 ----------------
 
 SCRIPT_PATH = os.path.abspath(__file__)
 # 本工具目录布局(本脚本在 question-split\ 根下):
 #   frame\  算法(add_frame2/Eng_frame)与历史输出  |  split\  预处理切分模块
-#   handwriting\pmrnet2 - 3\  字迹消除
+#   handwriting\remove\  字迹消除
 TOOL_DIR = os.path.join(os.path.dirname(SCRIPT_PATH), 'frame')
-# 默认输出目录: frame\output (原 default\output 随文件夹一起改名, 老结果不搬家)
-OUTPUT_DIR = os.path.join(TOOL_DIR, 'output')
-# 手写字迹消除(PmrNet): handwriting\pmrnet2 - 3\erase_batch.py
+OUTPUT_DIR = os.path.join(os.path.dirname(SCRIPT_PATH), 'output')
+os.makedirs(OUTPUT_DIR, exist_ok=True)
+# 手写字迹消除(PmrNet): handwriting\remove\erase_batch.py
 # = annotate_gui 同款流水线(分份滑窗擦除 -> scan3清残影), 省去 scan2 与人工标注
 HAND_DIR = os.path.join(os.path.dirname(SCRIPT_PATH),
-                        'handwriting', 'pmrnet2 - 3')
+                        'handwriting', 'remove')
 HAND_BATCH = os.path.join(HAND_DIR, 'erase_batch.py')
 
-# 候选解释器: 优先当前GUI自身, 再尝试本机已知的 Anaconda
 _PY_CANDIDATES = [sys.executable,
                   r'D:\Software\pytorch\Anaconda3\python.exe']
 _picked_python = None
@@ -163,7 +161,6 @@ def _pick_python(log=print):
         p = QProcess()
         p.setProcessChannelMode(QProcess.MergedChannels)
         p.setProcessEnvironment(_child_env(exe))
-        # selftest: 以与子进程完全相同的导入环境(PyQt5已加载)再导OCR
         p.start(exe, ['-u', SCRIPT_PATH, '--selftest'])
         ok = False
         if p.waitForStarted(8000):
@@ -179,7 +176,6 @@ def _pick_python(log=print):
     return None
 
 
-# 候选带 torch 的解释器(handwriting 环境): 本机实测 3.11 装了 CPU torch
 _TORCH_CANDIDATES = [
     r'C:\Users\PHY\AppData\Local\Programs\Python\Python311\python.exe',
     r'D:\Software\python\python.exe',
@@ -212,12 +208,12 @@ def _pick_torch_python(log=print):
 
 
 class EraseWorker(QProcess):
-    """手写字迹消除子进程: 调 handwriting\\pmrnet2 - 3\\erase_batch.py 对
+    """手写字迹消除子进程: 调 handwriting\\remove\\erase_batch.py 对
     切图文件夹里每张 jpg 做 PmrNet 分份擦除 + scan3 清残影,
     输出同名 png 后删掉原 jpg.
     与算法 Worker 一样跑在独立子进程, torch 崩溃不拖垮主窗口."""
     log_sig = pyqtSignal(str)
-    done_sig = pyqtSignal(int, str)      # 擦除成功张数, 文件夹
+    done_sig = pyqtSignal(int, str)
     fail_sig = pyqtSignal(str)
 
     def __init__(self, folder, parent=None):
@@ -226,6 +222,7 @@ class EraseWorker(QProcess):
         self._buf = b''
         self._ok = False
         self.setProcessChannelMode(QProcess.MergedChannels)
+        # cwd锁在handwriting\remove, 防erase_batch相对路径漂移
         self.setWorkingDirectory(HAND_DIR)
         self.readyReadStandardOutput.connect(self._on_ready)
         self.finished.connect(self._on_finished)
@@ -257,7 +254,6 @@ class EraseWorker(QProcess):
         if status == QProcess.CrashExit or code != 0:
             self.fail_sig.emit(f'字迹消除进程异常退出 (exit={code})')
             return
-        # 擦除成功(png与jpg同名) -> 删jpg, 只留干净png
         n = 0
         try:
             import glob as _g
@@ -279,23 +275,22 @@ class Worker(QProcess):
     """算法跑在独立子进程: 即使OCR原生崩溃, 主窗口也不会闪退."""
     log_sig = pyqtSignal(str)
     progress_sig = pyqtSignal(int, int)
-    # out, 题数, 框顶y列表, 实际题型, 预处理长图路径(空=未预处理), 框元数据
     done_sig = pyqtSignal(str, int, list, str, str, object)
     fail_sig = pyqtSignal(str)
 
     def __init__(self, src, out, mode, parent=None, split='none'):
         super().__init__(parent)
         self.src, self.out, self.mode = src, out, mode
-        self.split = split        # none/two/row4/grid4 预处理切分方式
+        self.split = split
         self._buf = b''
         self._n = -1
         self._tries = 0
-        self._bds = []            # 子进程回传的框顶y(供界面拖动/补线)
-        self._meta = None         # 子进程回传的框元数据(按框切割/CSV用)
-        self._prep = ''           # 子进程回传的预处理长图路径
-        self.kind = mode          # auto 档由"自动识别判定"行改写成 eng/mcq
+        self._bds = []
+        self._meta = None
+        self._prep = ''
+        self.kind = mode
         self.setProcessChannelMode(QProcess.MergedChannels)
-        # 子进程cwd锁在算法目录: 即使有漏网的相对路径也落在 frame\ 下
+        # 子进程cwd锁在工具目录(frame\): 双击启动时进程cwd不确定, 相对路径会漂移
         self.setWorkingDirectory(TOOL_DIR)
         self.readyReadStandardOutput.connect(self._on_ready)
         self.finished.connect(self._on_finished)
@@ -305,9 +300,10 @@ class Worker(QProcess):
         self._wd.setSingleShot(True)
         self._wd.timeout.connect(self._on_timeout)
 
-    WD_MS = 180_000        # 无任何输出的容忍时限(模型加载+1个条带约90s)
+    WD_MS = 180_000
 
     def _on_timeout(self):
+        # 用state()而非isRunning(): 老PyQt5(5.9)没有后者, 槽内AttributeError直接abort闪退
         if self.state() == QProcess.Running:
             self.log_sig.emit('!! 子进程长时间无输出(疑似OCR挂死), 强制结束...')
             self.kill()
@@ -321,7 +317,7 @@ class Worker(QProcess):
             return
         self.log_sig.emit(f'使用解释器: {exe}')
         self.setProcessEnvironment(_child_env(exe, utf8_io=True))
-        # 参数: --pipeline --mode X --split Y 图1[;图2...] 输出  (srcs在末参out之前)
+        # 以 --pipeline 模式重新拉起本脚本自身跑算法, 主进程全程不加载OCR
         self.start(exe,
                    ['-u', SCRIPT_PATH, '--pipeline', '--mode', self.mode,
                     '--split', self.split]
@@ -329,30 +325,31 @@ class Worker(QProcess):
         self._wd.start(self.WD_MS)
 
     def _on_ready(self):
-        self._wd.start(self.WD_MS)         # 收到任何输出即续命
+        # 子进程->GUI 行协议: PROG=进度 DONE=题数 BDS=框顶列表 PREP=长图路径 META=框元数据JSON
+        self._wd.start(self.WD_MS)
         self._buf += bytes(self.readAllStandardOutput())
         while b'\n' in self._buf:
             raw, self._buf = self._buf.split(b'\n', 1)
             line = raw.decode('utf-8', 'replace').rstrip('\r')
-            if line.startswith('PROG '):        # 进度: PROG done/total
+            if line.startswith('PROG '):
                 try:
                     a, b = line[5:].split('/')
                     self.progress_sig.emit(int(a), int(b))
                 except ValueError:
                     self.log_sig.emit(line)
-            elif line.startswith('DONE '):      # 完成: DONE 题数
+            elif line.startswith('DONE '):
                 try:
                     self._n = int(line[5:])
                 except ValueError:
                     pass
-            elif line.startswith('BDS '):       # 框顶: BDS y1,y2,...
+            elif line.startswith('BDS '):
                 try:
                     self._bds = [int(v) for v in line[4:].split(',') if v.strip()]
                 except ValueError:
                     pass
-            elif line.startswith('PREP '):      # 预处理长图: PREP 路径
+            elif line.startswith('PREP '):
                 self._prep = line[5:].strip()
-            elif line.startswith('META '):      # 框元数据: META <json>
+            elif line.startswith('META '):
                 try:
                     import json
                     self._meta = json.loads(line[5:])
@@ -371,7 +368,6 @@ class Worker(QProcess):
             self._buf = b''
         crashed = (status == QProcess.CrashExit
                    or (code != 0 and self._n < 0))
-        # onnxruntime偶发原生崩溃(0xC0000005): 自动重试, 最多2次
         if crashed and self._tries < 2:
             self._tries += 1
             self._n = -1
@@ -392,7 +388,6 @@ class Worker(QProcess):
                 f'可再点一次"开始处理", 或查看崩溃日志。')
 
 
-# ---------------- 可编辑预览画布 ----------------
 
 class Canvas(QWidget):
     """原图 + 叠加框线的可编辑画布:
@@ -413,15 +408,14 @@ class Canvas(QWidget):
         self._lw = 2
         self._drag = -1
         self._add = False
-        self._zoom = 1.0          # 滚轮缩放倍数(1=适应宽度)
-        self._undo = []           # 操作前边列表快照栈 (Ctrl+Z 逐级回退)
-        self.setFocusPolicy(Qt.StrongFocus)   # 接收Ctrl+Z按键
+        self._zoom = 1.0
+        self._undo = []
+        self.setFocusPolicy(Qt.StrongFocus)
         self.setMinimumHeight(400)
 
     def set_image(self, pm, bds, kind):
         self._pm = pm
-        # 边列表 = 各框顶边 + 最后一框的底边(默认贴图底H-3), 全部可拖动
-        self._bds = sorted(int(v) for v in bds) + [pm.height() - 3]
+        self._bds = sorted(int(v) for v in bds) + [pm.height() - 3]  # 边列表=各框顶边+末尾补一条底边, n条边围n-1个框
         self._color = QColor(255, 0, 0) if kind == 'eng' else QColor(0, 0, 0)
         self._lw = 3 if kind == 'eng' else 2
         self._drag = -1
@@ -436,6 +430,7 @@ class Canvas(QWidget):
             self._undo.pop(0)
 
     def keyPressEvent(self, e):
+        # Ctrl+Z: 弹撤销栈恢复上一次框线 (每次拖动/加框前 _push_undo 存快照)
         if e.key() == Qt.Key_Z and e.modifiers() & Qt.ControlModifier:
             if self._undo:
                 self._bds = self._undo.pop()
@@ -455,7 +450,6 @@ class Canvas(QWidget):
     def bds(self):
         return list(self._bds)
 
-    # ---- 坐标换算 ----
 
     def _scale(self):
         if self._pm is None:
@@ -477,7 +471,7 @@ class Canvas(QWidget):
         """按 适应宽度x缩放倍数 设定画布最小尺寸: 放大后出横向滚动条."""
         if self._pm is None:
             return
-        fit = self._view_w() / float(self._pm.width())   # 1倍=铺满视口宽
+        fit = self._view_w() / float(self._pm.width())
         s = fit * self._zoom
         self.setMinimumWidth(int(self._pm.width() * s) + 2 * self.MARGIN)
         self.setMinimumHeight(int(self._pm.height() * s) + 2 * self.MARGIN + 10)
@@ -486,11 +480,10 @@ class Canvas(QWidget):
         super().resizeEvent(e)
         self._sync_size()
 
-    # ---- Ctrl+滚轮缩放 ----
 
     def wheelEvent(self, e):
         if self._pm is None or not (e.modifiers() & Qt.ControlModifier):
-            return                      # 未按Ctrl: 交给滚动区正常上下滚动
+            return
         d = e.angleDelta().y()
         if d == 0:
             return
@@ -503,7 +496,6 @@ class Canvas(QWidget):
         self.update()
         e.accept()
 
-    # ---- 命中检测 ----
 
     def hit(self, iy):
         tol = max(8, int(6 / self._scale()))
@@ -514,7 +506,6 @@ class Canvas(QWidget):
                 best, dist = k, d
         return best
 
-    # ---- 绘制 ----
 
     def paintEvent(self, _e):
         p = QPainter(self)
@@ -547,7 +538,6 @@ class Canvas(QWidget):
         p.end()
         return pm
 
-    # ---- 鼠标交互 ----
 
     def mousePressEvent(self, e):
         if self._pm is None or not (e.buttons() & Qt.LeftButton):
@@ -562,7 +552,7 @@ class Canvas(QWidget):
             return
         self._drag = self.hit(iy)
         if self._drag >= 0:
-            self._push_undo()     # 拖动开始前存一次, Ctrl+Z 回到拖动前位置
+            self._push_undo()
 
     def mouseMoveEvent(self, e):
         if self._pm is None:
@@ -584,7 +574,6 @@ class Canvas(QWidget):
         self._drag = -1
 
 
-# ---------------- 主窗口 ----------------
 
 class MainWindow(QMainWindow):
     def __init__(self):
@@ -592,19 +581,19 @@ class MainWindow(QMainWindow):
         self.setWindowTitle('试卷框选工具·可编辑版 (本地算法, 无大模型)')
         self.resize(1280, 860)
         self._worker = None
-        self._eraser = None           # 字迹消除子进程(PmrNet)
+        self._eraser = None
         self._last_src = None
-        self._meta = None             # 子进程回传的框元数据(题号/文本/大题区)
-        self.setAcceptDrops(True)      # 支持把图片文件直接拖进窗口
+        self._meta = None
+        self._logbuf = []
+        self.setAcceptDrops(True)
         self._build_ui()
 
-    # ---- 拖拽图片: 拖入即填入原图路径(与"浏览"选图等效) ----
 
     IMG_EXT = ('.jpg', '.jpeg', '.png', '.bmp')
 
     def dragEnterEvent(self, e):
         md = e.mimeData()
-        # 旧版PyQt5(5.9)没有urlCount()/url(i), 用全版本可用的urls()列表
+        # 用urls()而非urlCount(): 老PyQt5(5.9)没有后者, 拖拽槽AttributeError会直接abort闪退
         if md.hasUrls() and any(
                 u.toLocalFile().lower().endswith(self.IMG_EXT)
                 for u in md.urls()):
@@ -624,7 +613,6 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(central)
         root = QHBoxLayout(central)
 
-        # 左侧控制面板
         left = QVBoxLayout()
         root.addLayout(left, stretch=0)
 
@@ -645,7 +633,6 @@ class MainWindow(QMainWindow):
         form.addRow('原图:', row_src)
         form.addRow('输出:', row_out)
         
-        # 题型选择: 自动识别(默认) / 选择题 / 英语大题
         self.cmb_mode = QComboBox()
         self.cmb_mode.addItem('自动识别（按字母占比判断）', 'auto')
         self.cmb_mode.addItem('选择题（1. 2. 3. 小题）', 'mcq')
@@ -653,9 +640,9 @@ class MainWindow(QMainWindow):
         self.cmb_mode.currentIndexChanged.connect(self._on_mode_changed)
         form.addRow('题型:', self.cmb_mode)
 
-        # 预处理切分(复用 split_join 算法): scan2扫描增强->纠偏->切2/4页->裁边->首尾拼长图
         self.cmb_split = QComboBox()
         self.cmb_split.addItem('二切分 (左右两页)', 'two')
+        self.cmb_split.addItem('三切分 (左中右三栏)', 'three')
         self.cmb_split.addItem('四切分 (横排四页)', 'row4')
         self.cmb_split.addItem('不切分 (直接处理原图)', 'none')
         
@@ -716,7 +703,6 @@ class MainWindow(QMainWindow):
         row_open.addWidget(btn_folder)
         left.addLayout(row_open)
 
-        # 右侧预览(可编辑画布: 拖动框线/加框补线)
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
         self._canvas = Canvas()
@@ -726,7 +712,6 @@ class MainWindow(QMainWindow):
         for w in (self.ed_src, self.ed_out):
             w.setMinimumWidth(320)
 
-    # ---- 交互 ----
 
     def _mode(self):
         """当前题型: 'auto'=自动识别 / 'mcq'=选择题(add_frame2) / 'eng'=英语大题(Eng_frame)"""
@@ -756,7 +741,6 @@ class MainWindow(QMainWindow):
 
     def _set_srcs(self, paths):
         self.ed_src.setText('; '.join(paths))
-        # 默认输出: output文件夹下, 第一张图名+题型后缀
         base = os.path.splitext(os.path.basename(paths[0]))[0]
         self.ed_out.setText(os.path.join(OUTPUT_DIR, base + self._suffix()))
 
@@ -794,9 +778,8 @@ class MainWindow(QMainWindow):
                                 + (f'\n找不到的文件: {bad[0]}' if bad else ''))
             return
         self.ed_src.setText('; '.join(srcs))
-        self.ed_out.setText(out)      # 回写绝对路径, 界面所见即子进程所用
+        self.ed_out.setText(out)
         if not out:
-            # 未填输出路径时, 兜底存到 output 文件夹
             base = os.path.splitext(os.path.basename(srcs[0]))[0]
             out = os.path.join(OUTPUT_DIR, base + self._suffix())
             self.ed_out.setText(out)
@@ -831,12 +814,20 @@ class MainWindow(QMainWindow):
 
     def append_log(self, msg):
         self.log.appendPlainText(msg)
-        # 同步落盘, 便于事后诊断
+        self._logbuf.append(msg)
+        if len(self._logbuf) > 800:
+            del self._logbuf[:-800]
+
+    def _save_error_log(self, err):
+        """只有报错才落盘: 覆盖写 error_resons.log = 时间+最近日志+错误详情"""
         try:
+            import datetime
             with open(os.path.join(os.path.dirname(SCRIPT_PATH),
-                                   'output_qt_process.log'),
-                      'a', encoding='utf-8') as f:
-                f.write(msg + '\n')
+                                   'error_resons.log'),
+                      'w', encoding='utf-8') as f:
+                f.write('[%s] %s\n\n--- 最近日志 ---\n' %
+                        (datetime.datetime.now(), err))
+                f.write('\n'.join(self._logbuf) + '\n')
         except OSError:
             pass
 
@@ -856,7 +847,7 @@ class MainWindow(QMainWindow):
         # 预处理过则底图是拼好的长图(框线坐标对应长图), 否则是原图
         pm = QPixmap(prep or self._last_src or '')
         if pm.isNull():
-            pm = QPixmap(out)      # 底图不可用时退回显示输出图(不可编辑)
+            pm = QPixmap(out)
             bds = []
         self._canvas.set_image(pm, bds, kind)
 
@@ -866,6 +857,7 @@ class MainWindow(QMainWindow):
         self.bar.setValue(0)
         self.lbl_status.setText('失败')
         self.log.appendPlainText(err)
+        self._save_error_log('处理失败: ' + err)
         QMessageBox.critical(self, '处理失败', err.splitlines()[-1])
 
     def _on_add_mode(self, on):
@@ -912,14 +904,14 @@ class MainWindow(QMainWindow):
         else:
             QMessageBox.warning(self, '保存失败', out)
 
-    # ---- 字迹消除: 子进程跑 PmrNet, 完成后 jpg -> png ----
 
     def _start_erase(self, folder):
+        # 同样用state()代替isRunning() (老PyQt5兼容, 见Worker._on_timeout)
         if self._eraser is not None and self._eraser.state() == QProcess.Running:
             QMessageBox.information(self, '提示', '上一次字迹消除还在进行中')
             return
         self.btn_erase.setEnabled(False)
-        self.bar.setRange(0, 0)          # 忙碌动画(CPU推理耗时不定)
+        self.bar.setRange(0, 0)
         self._eraser = EraseWorker(folder, self)
         self._eraser.log_sig.connect(self.log.appendPlainText)
         self._eraser.done_sig.connect(self._on_erase_done)
@@ -938,6 +930,7 @@ class MainWindow(QMainWindow):
         self.bar.setValue(0)
         self.lbl_status.setText('字迹消除失败')
         self.log.appendPlainText('字迹消除失败: ' + err)
+        self._save_error_log('字迹消除失败: ' + err)
 
     def _export_boxes(self, out, suffix=''):
         """按当前框线把每题切成单图(按识别到的题号命名), 并生成题目CSV.
@@ -950,7 +943,7 @@ class MainWindow(QMainWindow):
         if not meta or not meta.get('boxes'):
             return 0, ''
         import csv
-        edges = self._canvas.bds()          # 当前框线(含拖动/加框结果)
+        edges = self._canvas.bds()
         pm = self._canvas._pm
         if pm is None or pm.isNull() or len(edges) < 2:
             return 0, ''
@@ -959,7 +952,7 @@ class MainWindow(QMainWindow):
             (srcs[0] if srcs else self._last_src) or '题目'))[0]
         folder = os.path.join(os.path.dirname(out) or '.', stem + suffix)
         os.makedirs(folder, exist_ok=True)
-        for old in os.listdir(folder):      # 重跑同一张图: 清掉上次的切图/CSV
+        for old in os.listdir(folder):
             if old.lower().endswith(('.jpg', '.png')) or old == '题目.csv':
                 try:
                     os.remove(os.path.join(folder, old))
@@ -972,28 +965,28 @@ class MainWindow(QMainWindow):
             y0, y1 = int(edges[k]), int(edges[k + 1])
             if y1 - y0 < 8:
                 continue
-            # 原算法框顶落在本段内的框 -> 题号取第一个, 文本按序拼接
             sel = [b for b in boxes if y0 <= int(b['top']) < y1]
             num = sel[0].get('num') if sel else None
             text = ' '.join(b['text'] for b in sel if b.get('text')).strip()
             name = str(num) if num is not None else f'框{k + 1}'
             fp = os.path.join(folder, name + '.jpg')
             j = 2
-            while os.path.exists(fp):       # 题号重名(OCR误读)时加后缀
+            while os.path.exists(fp):
                 fp = os.path.join(folder, f'{name}_{j}.jpg')
                 j += 1
             pm.copy(QRect(0, y0, pm.width(), y1 - y0)).save(fp, 'JPG', 92)
-            if kind == 'eng':               # 红框即大题: 内容进大题列
+            if kind == 'eng':
                 rows.append([k + 1, '英语题', text])
             else:
                 bt = ''
-                if big:                     # 大题内容 = 覆盖本框的大题区文本
+                if big:
                     cand = [g for g in big if g['y0'] <= y0]
                     if cand:
                         bt = max(cand, key=lambda g: g['y0'])['text']
                 rows.append([num if num is not None else k + 1,
                              '选择题', bt])
             cnt += 1
+        # utf-8-sig(带BOM): Excel双击打开CSV中文不乱码
         with open(os.path.join(folder, '题目.csv'), 'w',
                   newline='', encoding='utf-8-sig') as f:
             w = csv.writer(f)
@@ -1020,29 +1013,25 @@ def main():
     # (两个算法模块都连带加载 numpy/cv2/rapidocr, 与子进程环境一致)
     if '--selftest' in sys.argv:
         sys.path.insert(0, TOOL_DIR)
-        import add_frame2  # noqa: F401
-        import Eng_frame   # noqa: F401
+        import add_frame2
+        import Eng_frame
         sys.exit(0)
 
-    # 子进程管线模式: 只跑算法, 日志走stdout, 不创建Qt窗口
     if '--pipeline' in sys.argv:
         i = sys.argv.index('--pipeline')
         rest = sys.argv[i + 1:]
-        # --mode mcq|eng 决定跑哪套算法, 缺省 mcq(选择题)
         mode = 'mcq'
         if '--mode' in rest:
             mi = rest.index('--mode')
             mode = rest[mi + 1]
             rest = rest[:mi] + rest[mi + 2:]
-        # --split none|two|row4|grid4: 预处理切分方式(复用 split_join 算法)
         split = 'none'
         if '--split' in rest:
             si = rest.index('--split')
             split = rest[si + 1]
             rest = rest[:si] + rest[si + 2:]
         out = rest[-1]
-        srcs = rest[:-1]          # 末参是输出, 前面可跟多张输入图
-        # 算法只在子进程模式导入, GUI主进程不碰OCR库, 保持启动轻量并规避DLL冲突
+        srcs = rest[:-1]
         sys.path.insert(0, TOOL_DIR)
         import faulthandler
         faulthandler.enable()
@@ -1060,7 +1049,8 @@ def main():
             # 子进程用的Anaconda解释器自带可用的 cv2/numpy
             if demo_dir not in sys.path:
                 sys.path.insert(0, demo_dir)
-            from split_2 import imread_cn, imwrite_cn, deskew, split_pages
+            from split_2 import (imread_cn, imwrite_cn, deskew,
+                                 split_pages, split_pages3)
             from cut_bumf import cut_and_trim, stitch_long
             from scan import scan2
             pages = []
@@ -1073,6 +1063,8 @@ def main():
                 img = deskew(img)
                 if split == 'two':
                     ps = [cut_and_trim(p) for p in split_pages(img)]
+                elif split == 'three':
+                    ps = [cut_and_trim(p) for p in split_pages3(img)]
                 elif split in ('row4', 'grid4'):
                     from split4_demo import split_row4, split_grid4
                     # split4_demo 模块顶部会自己把 <其所在目录>\libs 插进
@@ -1085,7 +1077,7 @@ def main():
                                    if os.path.normpath(p) != _lb]
                     fn = split_row4 if split == 'row4' else split_grid4
                     ps = [cut_and_trim(p) for p in fn(img)]
-                else:                       # 不切分但多图: 只scan2+纠偏后直接拼
+                else:
                     ps = [img]
                 pages.extend(ps)
                 log(f'  得到 {len(ps)} 页, 累计 {len(pages)} 页')
@@ -1099,12 +1091,10 @@ def main():
             src = srcs[0]
         res = {}
         if mode == 'auto':
-            # 自动识别: 先OCR一次, 按字母占比决定走哪套算法(结果复用, 不重复OCR)
-            from add_frame2 import load_and_clean, ocr_lines, process
+            from add_frame2 import load_and_clean, ocr_lines, process, make_ocr
             from Eng_frame import is_english, process_eng
-            from rapidocr_onnxruntime import RapidOCR
             _rgb, _rowink, ocrgb, _dark = load_and_clean(src)
-            ocr = RapidOCR(intra_op_num_threads=1, inter_op_num_threads=1)
+            ocr = make_ocr()
             seen = ocr_lines(ocrgb, ocr, log, prog)
             eng = is_english(seen, log)
             log(f'>>> 自动识别判定: {"英语大题" if eng else "选择题"}')
@@ -1117,19 +1107,15 @@ def main():
                                  ocr=ocr, seen=seen, result=res)
             kind = 'eng' if eng else 'mcq'
         elif mode == 'eng':
-            # 英语大题: Eng_frame.process_eng 返回 (框顶y列表, 输出路径)
             from Eng_frame import process_eng
             bds, _ = process_eng(src, out, log=log, progress=prog, result=res)
             n = len(bds)
             kind = 'eng'
         else:
-            # 选择题: add_frame2.process 返回 (框顶y列表, 题数)
             from add_frame2 import process
             bds, n = process(src, out, log=log, progress=prog, result=res)
             kind = 'mcq'
-        # 框顶列表回传GUI: 界面叠加可拖动的框线(移动/加框/保存修改)
         print('BDS ' + ','.join(str(int(v)) for v in bds), flush=True)
-        # 框元数据(题号/框内文本/大题区): 供"保存"按框切割出图+题目CSV
         try:
             import json
             print('META ' + json.dumps(_build_meta(res, kind),
@@ -1139,13 +1125,8 @@ def main():
         print(f'DONE {n}', flush=True)
         sys.exit(0)
 
-    # 原生级崩溃(段错误)时把C栈写入日志, 便于定位
-    import faulthandler
-    crash_log = open(os.path.join(
-        os.path.dirname(os.path.abspath(__file__)),
-        'output_qt_crash.log'), 'w', encoding='utf-8')
-    faulthandler.enable(file=crash_log)
-
+    # 不再预开崩溃日志文件(避免每次运行都生成): OCR子进程的原生崩溃栈
+    # 会经stdout进日志缓冲, 失败时由 _save_error_log 统一写 error_resons.log
     app = QApplication(sys.argv)
     win = MainWindow()
     win.show()
